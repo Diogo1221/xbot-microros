@@ -1178,14 +1178,31 @@ for (size_t i = 0; i < num_joints; i++) {
 
 #if IS_BOT_BOARD
     if (i == 2) {
-        float speed = targets_local[2];
-        bool  dir   = (speed >= 0.0f);
-        float duty  = fabsf(speed);
+        // CLOSED LOOP (same velocity_pid / signed-tacho convention as BOT j0):
+        // targets_local[2] = wheel speed setpoint in rad/s.
+        float vel_set = targets_local[2];
+        float cur_vel = current_joints_velocities[2];
+        if (Kp_vel[2] < 0.01f || fabsf(vel_set) < 1e-3f) {      // KP_ZERO / zero command: off + reset
+            integral_vel[2] = 0.0f; prev_error_vel[2] = 0.0f; last_cmd[2] = 0.0f;
+            g_wheel_duty = 0.0f;
+            motor_control(2, false, true, 0.0f);
+            DBG_MOTOR("WHEEL", current_joints_positions[2], 0.0f, cur_vel, 0.0f);
+            continue;
+        }
+        float cur_vel_signed = (vel_set < 0.0f) ? -cur_vel : cur_vel;   // tacho is unsigned
+        float pwm_out = velocity_pid(2, vel_set, cur_vel_signed, dt);   // clamped to g_pwm_max[2]
+        bool  dir     = (vel_set >= 0.0f);
+        float duty    = fabsf(pwm_out);
         if (duty > MOTOR_PWM_MAX[2]) duty = MOTOR_PWM_MAX[2];
+        // OPEN LOOP (previous version): targets_local[2] was duty %
+        // float speed = targets_local[2];
+        // bool  dir   = (speed >= 0.0f);
+        // float duty  = fabsf(speed);
+        // if (duty > MOTOR_PWM_MAX[2]) duty = MOTOR_PWM_MAX[2];
         g_wheel_duty = dir ? duty : -duty;   // debug: expose the wheel drive on the j1 line
         motor_control(2, duty > 0.0f, dir, duty);
         DBG_MOTOR("WHEEL", current_joints_positions[2], 0.0f,
-                  current_joints_velocities[2], dir ? duty : -duty);
+                  cur_vel, dir ? duty : -duty);
         continue;
     }
 #endif
