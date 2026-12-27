@@ -145,7 +145,7 @@ unsigned int num_handles = 4 /*Subs*/ + 0 /*Timer*/ + 0 /*Service*/;
 #if IS_TOP_BOARD
 volatile float g_pwm_max[2] = {80.0f, 70.0f};
 #elif IS_BOT_BOARD
-volatile float g_pwm_max[3] = {95.0f, 90.0f, 80.0f};
+volatile float g_pwm_max[3] = {95.0f, 90.0f, 40.0f};   // [2] wheel duty ceiling: 40 % (adjustable via config data[6])
 #endif
 volatile float g_k_brake       = 12.0f;   // (unused by the EM brake; kept for config compatibility)
 volatile float g_brake_dist    = 0.12f;   // rad: engage the brake only within this of target
@@ -1178,27 +1178,38 @@ for (size_t i = 0; i < num_joints; i++) {
 
 #if IS_BOT_BOARD
     if (i == 2) {
-        // CLOSED LOOP (same velocity_pid / signed-tacho convention as BOT j0):
-        // targets_local[2] = wheel speed setpoint in rad/s.
-        float vel_set = targets_local[2];
+        // Wheel drive, selectable at runtime by Kp_vel[2] (PID message, joint 2):
+        //   Kp_vel[2] <  0.01  -> OPEN LOOP : targets_local[2] = duty %
+        //   Kp_vel[2] >= 0.01  -> CLOSED LOOP: targets_local[2] = wheel speed setpoint in % of the
+        //                         no-load speed (178 rpm = 18.64 rad/s), so the host/GUI command is
+        //                         unchanged. velocity_pid, same signed-tacho
+        //                         convention as BOT j0; its output is clamped to g_pwm_max[2].
+        float cmd     = targets_local[2];
         float cur_vel = current_joints_velocities[2];
-        if (Kp_vel[2] < 0.01f || fabsf(vel_set) < 1e-3f) {      // KP_ZERO / zero command: off + reset
-            integral_vel[2] = 0.0f; prev_error_vel[2] = 0.0f; last_cmd[2] = 0.0f;
-            g_wheel_duty = 0.0f;
-            motor_control(2, false, true, 0.0f);
-            DBG_MOTOR("WHEEL", current_joints_positions[2], 0.0f, cur_vel, 0.0f);
-            continue;
+        bool  dir, closed = (Kp_vel[2] >= 0.01f);
+        float duty;
+        if (closed) {
+            if (fabsf(cmd) < 1e-3f) {                       // zero command: off + reset integrator
+                integral_vel[2] = 0.0f; prev_error_vel[2] = 0.0f; last_cmd[2] = 0.0f;
+                g_wheel_duty = 0.0f;
+                motor_control(2, false, true, 0.0f);
+                DBG_MOTOR("WHEEL", current_joints_positions[2], 0.0f, cur_vel, 0.0f);
+                continue;
+            }
+            const float WHEEL_NOLOAD_RAD_S = 178.0f * 2.0f * (float)M_PI / 60.0f;   // 18.64 rad/s
+            float vel_set = cmd * 0.01f * WHEEL_NOLOAD_RAD_S;           // % of max speed -> rad/s
+            float cur_vel_signed = (cmd < 0.0f) ? -cur_vel : cur_vel;   // tacho is unsigned
+            float pwm_out = velocity_pid(2, vel_set, cur_vel_signed, dt);   // clamped to g_pwm_max[2]
+            dir  = (cmd >= 0.0f);
+            // The wheel cannot brake by reversing: only keep the component that drives in the
+            // commanded direction (overspeed -> 0 duty), otherwise |u| becomes positive feedback.
+            duty = dir ? fmaxf(pwm_out, 0.0f) : fmaxf(-pwm_out, 0.0f);
+        } else {
+            integral_vel[2] = 0.0f; prev_error_vel[2] = 0.0f;            // OPEN LOOP: duty direct
+            dir  = (cmd >= 0.0f);
+            duty = fabsf(cmd);
         }
-        float cur_vel_signed = (vel_set < 0.0f) ? -cur_vel : cur_vel;   // tacho is unsigned
-        float pwm_out = velocity_pid(2, vel_set, cur_vel_signed, dt);   // clamped to g_pwm_max[2]
-        bool  dir     = (vel_set >= 0.0f);
-        float duty    = fabsf(pwm_out);
         if (duty > MOTOR_PWM_MAX[2]) duty = MOTOR_PWM_MAX[2];
-        // OPEN LOOP (previous version): targets_local[2] was duty %
-        // float speed = targets_local[2];
-        // bool  dir   = (speed >= 0.0f);
-        // float duty  = fabsf(speed);
-        // if (duty > MOTOR_PWM_MAX[2]) duty = MOTOR_PWM_MAX[2];
         g_wheel_duty = dir ? duty : -duty;   // debug: expose the wheel drive on the j1 line
         motor_control(2, duty > 0.0f, dir, duty);
         DBG_MOTOR("WHEEL", current_joints_positions[2], 0.0f,
